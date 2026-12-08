@@ -43,8 +43,11 @@ class SkeletonOptimizationAgent(BaselineAgent):
         # Students can add algorithm parameters here
         # Example: Hungarian algorithm matrices, greedy search parameters, etc.
         self.staffing_parameters = {
-            'hire_threshold_ratio': 3.0,
-            'fire_threshold_ratio': 2.0,
+            'hire_threshold_ratio': 2.0,   # hire when queue > 2 orders per worker
+            'fire_threshold_ratio': 0.5,   # fire when queue < 0.5 orders per worker
+            'min_workers': 3,
+            'max_workers': 10,
+            'decision_interval': 25,
             'profit_threshold': 0
         }
         
@@ -55,7 +58,8 @@ class SkeletonOptimizationAgent(BaselineAgent):
         """Reset agent state - students should expand this"""
         self.action_history = []
         self.reward_history = []
-        # TODO: Reset any neural network states, replay buffers, etc.
+        # Layout optimization state is rebuilt for the new episode's grid
+        self._layout_grid_ref = None
     
     def get_action(self, observation: Dict) -> Dict:
         """
@@ -70,7 +74,7 @@ class SkeletonOptimizationAgent(BaselineAgent):
         employee_info = observation['employees']
         
         action = {
-            'staffing_action': self._get_naive_staffing_action(financial_state, employee_info),
+            'staffing_action': self._get_layout_support_staffing_action(current_timestep),
             'layout_swap': self._get_naive_layout_action(current_timestep),
             'order_assignments': self._get_naive_order_assignments(queue_info, employee_info)
         }
@@ -80,6 +84,36 @@ class SkeletonOptimizationAgent(BaselineAgent):
         
         return action
     
+    def _get_layout_support_staffing_action(self, current_timestep) -> int:
+        """
+        Minimal staffing fix so the layout optimizer has a chance to work.
+
+        The original random staffing (_get_naive_staffing_action, kept below for
+        reference) hires workers and managers ~30% of timesteps and bankrupts the
+        warehouse within a few hundred steps, long before any layout change can
+        pay off. This replacement keeps exactly one manager (needed to carry out
+        layout swaps) and sizes the worker pool to the order queue.
+        Full staffing optimization is Week 2 work.
+        """
+        if current_timestep % self.staffing_parameters['decision_interval'] != 0:
+            return 0
+
+        employees = self.env.employees
+        num_managers = sum(1 for e in employees if e.is_manager)
+        num_workers = len(employees) - num_managers
+        queue_length = len(self.env.order_queue.orders)
+        p = self.staffing_parameters
+
+        if num_managers == 0:
+            return 3  # Hire a manager: layout swaps need one
+        if num_workers < p['min_workers']:
+            return 1
+        if queue_length > num_workers * p['hire_threshold_ratio'] and num_workers < p['max_workers']:
+            return 1  # Queue is growing faster than workers can handle
+        if (queue_length < num_workers * p['fire_threshold_ratio'] and num_workers > p['min_workers']):
+            return 2  # Over-staffed: the environment fires an idle worker first
+        return 0
+
     def _get_naive_staffing_action(self, financial_state, employee_info) -> int:
         """
         WEEK 2 STEP 1: Staffing decisions - students should improve this!
@@ -114,26 +148,307 @@ class SkeletonOptimizationAgent(BaselineAgent):
     
     def _get_naive_layout_action(self, current_timestep) -> list:
         """
-        WEEK 1 STEP 1: Layout optimization - students should improve this!
-        
-        Current problems:
-        - Random swaps with no strategic purpose
-        - Ignores item co-occurrence patterns
-        - No consideration of delivery distances
-        - Wastes manager time on pointless moves
+        WEEK 1: Greedy layout optimization (frequency + co-occurrence).
+
+        Objective: minimize the frequency-weighted walking distance between
+        stored items and the truck bay, i.e. sum over cells of
+        access_frequency(item in cell) x walking_distance(cell -> truck bay).
+
+        Algorithm (greedy local search, one swap at a time):
+          Phase 1 - Hot items toward delivery: evaluate every swap between a
+                    "hot" item (top 25% by access frequency) and a closer cell
+                    holding a colder item (or nothing). Pick the swap with the
+                    largest benefit = (freq_hot - freq_cold) x distance_saved.
+          Phase 2 - Co-occurrence clustering: if no hot-item swap is worth it,
+                    move one item of a frequently co-ordered pair next to its
+                    partner, as long as that does not push it farther from
+                    delivery (so Phase 2 never undoes Phase 1).
+
+        Swaps are only issued when a manager is idle (they carry them out) and
+        the order queue is manageable, so manager time is never wasted.
         """
-        
-        # TODO WEEK 1 STEP 1: Students should implement intelligent layout optimization
-        # Current approach: Occasionally make random swaps
-        
-        if current_timestep % 100 == 0 and np.random.random() < 0.2:  # Random timing
-            # Pick two random positions to swap
-            grid_size = self.env.grid_width * self.env.grid_height
-            pos1 = np.random.randint(0, grid_size)
-            pos2 = np.random.randint(0, grid_size)
-            return [pos1, pos2]
-        
-        return [0, 0]  # No swap
+        grid = self.env.warehouse_grid
+
+        # Layout state is rebuilt whenever the environment creates a new grid
+        if getattr(self, '_layout_grid_ref', None) is not grid:
+            self._init_layout_state()
+
+        # Track layout quality every 100 steps (used for debugging / reflection)
+        if current_timestep % 100 == 0:
+            self.track_layout_performance()
+
+        # Only start once there is enough demand data to trust the frequencies
+        if current_timestep < self.layout_params['warmup_steps']:
+            return [0, 0]
+
+        # A swap only does something if a manager is idle to carry it out
+        if not self._manager_is_idle():
+            return [0, 0]
+
+        # Only optimize when the queue is manageable
+        queue_length = len(self.env.order_queue.orders)
+        num_workers = sum(1 for e in self.env.employees if not e.is_manager)
+        if queue_length > max(1, num_workers) * self.layout_params['queue_ratio_limit']:
+            return [0, 0]
+
+        # Phase 1: move hot items closer to delivery
+        swap = self._find_frequency_swap()
+
+        # Phase 2: cluster items that are frequently ordered together
+        if swap is None and current_timestep - self._last_cooccurrence_step >= self.layout_params['cooccurrence_interval']:
+            swap = self._find_cooccurrence_swap()
+            if swap is not None:
+                self._last_cooccurrence_step = current_timestep
+                self.layout_stats['phase2_swaps'] += 1
+        elif swap is not None:
+            self.layout_stats['phase1_swaps'] += 1
+
+        if swap is None:
+            return [0, 0]
+
+        self._record_swap(swap, current_timestep)
+        return swap
+
+    # ------------------------------------------------------------------
+    # Layout optimization helpers
+    # ------------------------------------------------------------------
+
+    def _init_layout_state(self):
+        """Precompute static layout data for the current grid."""
+        grid = self.env.warehouse_grid
+        self._layout_grid_ref = grid
+        self.layout_params = {
+            'warmup_steps': 30,           # wait for some access data first
+            'hot_percentile': 75,         # top 25% of items are "hot"
+            'min_distance_saved': 1,      # must move at least 1 step closer
+            'min_benefit': 2.0,           # (freq diff) x (distance saved) threshold
+            'queue_ratio_limit': 20.0,    # skip layout work if queue is exploding
+            'swap_cooldown': 150,         # don't touch the same cell again too soon
+            'cooccurrence_interval': 200, # Phase 2 runs less often than Phase 1
+            'min_cooccurrence': 3,
+            'min_pair_distance': 4,
+        }
+        self.layout_stats = {'phase1_swaps': 0, 'phase2_swaps': 0}
+        self.layout_metrics = []
+        self._recent_swap_cells = {}
+        self._last_cooccurrence_step = -10**9
+
+        # Storage cells
+        self._storage_cells = [(x, y) for y in range(grid.height) for x in range(grid.width)
+                               if grid.cell_types[y, x] == 1]
+        self._delivery_positions = getattr(grid, 'truck_bay_positions',
+                                           [(grid.width // 2, grid.height // 2)])
+        # Walking distance from each storage cell to the nearest truck bay
+        self._cell_cost = self._compute_walking_distances(grid)
+        self._max_cost = max(self._cell_cost.values()) if self._cell_cost else 1
+
+    def _compute_walking_distances(self, grid):
+        """
+        BFS over walkable cells from the truck bays. Storage cells are not
+        walkable, so a cell's cost is 1 + the distance of its best walkable
+        neighbour. This reflects how far a worker actually walks, which is
+        more accurate than straight Manhattan distance around shelving.
+        Falls back to Manhattan distance for unreachable cells.
+        """
+        from collections import deque
+        INF = 10**9
+        dist = np.full((grid.height, grid.width), INF, dtype=np.int64)
+        q = deque()
+        for (bx, by) in self._delivery_positions:
+            dist[by, bx] = 0
+            q.append((bx, by))
+        while q:
+            x, y = q.popleft()
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                nx, ny = x + dx, y + dy
+                if (0 <= nx < grid.width and 0 <= ny < grid.height and
+                        dist[ny, nx] == INF and grid.cell_types[ny, nx] != 1):
+                    dist[ny, nx] = dist[y, x] + 1
+                    q.append((nx, ny))
+
+        cost = {}
+        for (x, y) in self._storage_cells:
+            best = INF
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                nx, ny = x + dx, y + dy
+                if 0 <= nx < grid.width and 0 <= ny < grid.height and dist[ny, nx] < INF:
+                    best = min(best, dist[ny, nx] + 1)
+            if best == INF:
+                best = min(grid.manhattan_distance((x, y), d) for d in self._delivery_positions)
+            cost[(x, y)] = int(best)
+        return cost
+
+    def _manager_is_idle(self) -> bool:
+        try:
+            from ..environment.employee import EmployeeState
+        except ImportError:
+            from environment.employee import EmployeeState
+        # The environment always gives the swap to the FIRST manager it finds
+        for emp in self.env.employees:
+            if emp.is_manager:
+                return emp.state == EmployeeState.IDLE
+        return False
+
+    def _cell_on_cooldown(self, cell) -> bool:
+        last = self._recent_swap_cells.get(cell)
+        return last is not None and self.env.current_timestep - last < self.layout_params['swap_cooldown']
+
+    def _record_swap(self, swap, timestep):
+        grid = self.env.warehouse_grid
+        for idx in swap:
+            self._recent_swap_cells[(idx % grid.width, idx // grid.width)] = timestep
+
+    def _item_frequencies(self):
+        """Per-cell demand: an item's access count split across its copies."""
+        grid = self.env.warehouse_grid
+        freq = grid.item_access_frequency
+        copies = np.bincount(grid.item_grid[grid.item_grid >= 0].ravel(),
+                             minlength=len(freq)).astype(float)
+        copies[copies == 0] = 1.0
+        return freq, freq / copies
+
+    def _find_frequency_swap(self):
+        """
+        Phase 1 - greedy frequency-based optimization.
+        Returns [hot_item_index, target_index] for the best swap, or None.
+        """
+        grid = self.env.warehouse_grid
+        freq, per_copy = self._item_frequencies()
+        active = per_copy[freq > 0]
+        if active.size == 0:
+            return None
+
+        # Hot items = top 25% by (per-copy) access frequency
+        hot_threshold = np.percentile(active, self.layout_params['hot_percentile'])
+
+        def cell_value(pos):
+            item = grid.item_grid[pos[1], pos[0]]
+            return 0.0 if item < 0 else float(per_copy[item])
+
+        best_benefit = self.layout_params['min_benefit']
+        best_swap = None
+        for hot_pos in self._storage_cells:
+            hot_item = grid.item_grid[hot_pos[1], hot_pos[0]]
+            if hot_item < 0 or self._cell_on_cooldown(hot_pos):
+                continue
+            hot_val = float(per_copy[hot_item])
+            if hot_val < hot_threshold:
+                continue
+            swap = self._find_closer_position(hot_pos, hot_val, cell_value)
+            if swap is not None and swap[0] > best_benefit:
+                best_benefit, best_swap = swap
+        return best_swap
+
+    def _find_closer_position(self, current_pos, current_val, cell_value):
+        """
+        Exhaustive neighbourhood search: find the storage cell closer to
+        delivery whose swap gives the largest drop in weighted distance.
+        Returns (benefit, [current_index, target_index]) or None.
+        """
+        grid = self.env.warehouse_grid
+        current_cost = self._cell_cost[current_pos]
+        current_idx = current_pos[1] * grid.width + current_pos[0]
+
+        best = None
+        for cand in self._storage_cells:
+            saved = current_cost - self._cell_cost[cand]
+            if saved < self.layout_params['min_distance_saved'] or self._cell_on_cooldown(cand):
+                continue
+            cand_val = cell_value(cand)
+            if cand_val >= current_val:
+                continue  # only displace colder items (or empty cells)
+            # Weighted-distance reduction from swapping the two cells
+            benefit = (current_val - cand_val) * saved
+            if best is None or benefit > best[0]:
+                best = (benefit, [current_idx, cand[1] * grid.width + cand[0]])
+        return best
+
+    def _find_cooccurrence_swap(self):
+        """
+        Phase 2 - greedy co-occurrence clustering.
+        Finds the frequently co-ordered pair with the highest
+        co-occurrence x distance, then moves one item next to the other.
+        """
+        grid = self.env.warehouse_grid
+        co = grid.item_cooccurrence
+        if co.max() <= self.layout_params['min_cooccurrence']:
+            return None
+        _, per_copy = self._item_frequencies()
+
+        # Nearest copies of each item type
+        locations = {}
+        for (x, y) in self._storage_cells:
+            item = grid.item_grid[y, x]
+            if item >= 0:
+                locations.setdefault(int(item), []).append((x, y))
+
+        best_benefit, best_swap = 0, None
+        pairs = np.argwhere(np.triu(co, 1) > self.layout_params['min_cooccurrence'])
+        for item1, item2 in pairs:
+            if item1 not in locations or item2 not in locations:
+                continue
+            pos1, pos2 = min(((a, b) for a in locations[item1] for b in locations[item2]),
+                             key=lambda ab: grid.manhattan_distance(ab[0], ab[1]))
+            dist = grid.manhattan_distance(pos1, pos2)
+            if dist <= self.layout_params['min_pair_distance']:
+                continue
+            benefit = co[item1, item2] * dist
+            if benefit <= best_benefit:
+                continue
+            # Move the item that is farther from delivery next to its partner
+            mover, anchor = (pos1, pos2) if self._cell_cost[pos1] >= self._cell_cost[pos2] else (pos2, pos1)
+            swap = self._find_adjacent_slot(mover, anchor, per_copy)
+            if swap is not None:
+                best_benefit, best_swap = benefit, swap
+        return best_swap
+
+    def _find_adjacent_slot(self, mover, anchor, per_copy):
+        """Find a cell near `anchor` that is no farther from delivery than
+        `mover` and holds a colder item (or nothing)."""
+        grid = self.env.warehouse_grid
+        if self._cell_on_cooldown(mover):
+            return None
+        mover_item = grid.item_grid[mover[1], mover[0]]
+        mover_val = per_copy[mover_item]
+        candidates = sorted(
+            (c for c in self._storage_cells
+             if c != mover and c != anchor and grid.manhattan_distance(c, anchor) <= 2),
+            key=lambda c: (grid.manhattan_distance(c, anchor), self._cell_cost[c]))
+        for c in candidates:
+            if self._cell_cost[c] > self._cell_cost[mover] or self._cell_on_cooldown(c):
+                continue
+            item = grid.item_grid[c[1], c[0]]
+            if item < 0 or per_copy[item] < mover_val:
+                return [mover[1] * grid.width + mover[0], c[1] * grid.width + c[0]]
+        return None
+
+    def track_layout_performance(self):
+        """Record layout efficiency over time (for debugging and reflection)."""
+        if not hasattr(self, 'layout_metrics'):
+            self.layout_metrics = []
+        self.layout_metrics.append({
+            'timestep': self.env.current_timestep,
+            'efficiency': self._calculate_layout_efficiency(),
+            'phase1_swaps': self.layout_stats['phase1_swaps'],
+            'phase2_swaps': self.layout_stats['phase2_swaps'],
+        })
+
+    def _calculate_layout_efficiency(self):
+        """
+        1 - (frequency-weighted average walking distance / max distance).
+        Higher is better: hot items are sitting close to the truck bay.
+        """
+        grid = self.env.warehouse_grid
+        _, per_copy = self._item_frequencies()
+        total_w, total_wd = 0.0, 0.0
+        for pos in self._storage_cells:
+            item = grid.item_grid[pos[1], pos[0]]
+            if item >= 0 and per_copy[item] > 0:
+                total_w += per_copy[item]
+                total_wd += per_copy[item] * self._cell_cost[pos]
+        if total_w == 0:
+            return 0.0
+        return 1.0 - (total_wd / total_w) / self._max_cost
     
     def _get_naive_order_assignments(self, queue_info, employee_info) -> list:
         """
