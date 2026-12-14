@@ -171,20 +171,28 @@ class Gatherer:
         self.food_collected += portion
     
     def calculate_fitness(self):
-    survival_score = self.age / 1800.0
-    food_score = self.food_collected / 100.0
-    energy_score = self.energy / 100.0
-    alive_bonus = 0.25 if self.alive else 0
+        """Reward long-term survival, useful resource gathering, and energy.
 
-    fitness = (
-        survival_score
-        + food_score
-        + (0.25 * energy_score)
-        + alive_bonus
-    )
+        Each part is scaled to 0-1 and weighted, so no single goal dominates and
+        fitness is never negative (a gatherer that dies instantly scores ~0).
+        """
+        survival_score = min(self.age / 1800.0, 1.0)
+        food_score = min(self.food_collected / 100.0, 1.0)
 
-    return fitness
-    
+        max_energy = max(1.0, GATHERER_MAX_ENERGY)
+        energy_score = max(0.0, min(self.energy / max_energy, 1.0))
+
+        alive_bonus = 0.10 if self.alive else 0.0
+
+        fitness = (
+            0.45 * survival_score
+            + 0.35 * food_score
+            + 0.20 * energy_score
+            + alive_bonus
+        )
+
+        return fitness
+
     def take_damage(self):
         """Handle death/life loss"""
         self.alive = False

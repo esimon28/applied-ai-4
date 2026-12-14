@@ -27,23 +27,35 @@ class GeneticAlgorithm:
         return fitness_scores
     
     def select_survivors(self, fitness_scores):
-    if not fitness_scores:
-        return []
+        """Elitism + tournament selection.
 
-    survivor_count = max(1, len(fitness_scores) // 2)
-    candidates = list(fitness_scores)
-    survivors = []
+        The top 20% of survivors are kept automatically so the best genes are
+        never lost; the rest are picked by 3-way tournaments, which keeps
+        selection pressure while still giving average gatherers a chance
+        (preserving diversity and reducing the effect of lucky runs).
+        """
+        if not fitness_scores:
+            return []
 
-    while candidates and len(survivors) < survivor_count:
-        tournament_size = min(3, len(candidates))
-        tournament = random.sample(candidates, tournament_size)
-        winner = max(tournament, key=lambda item: item[1])
+        survivor_count = max(1, len(fitness_scores) // 2)
 
-        survivors.append(winner[0])
-        candidates.remove(winner)
+        # Preserve the strongest individuals through elitism.
+        elite_count = max(1, survivor_count // 5)
+        survivors = [gatherer for gatherer, score in fitness_scores[:elite_count]]
 
-    return survivors
-    
+        # Use tournament selection for the remaining survivors.
+        remaining = list(fitness_scores[elite_count:])
+
+        while remaining and len(survivors) < survivor_count:
+            tournament_size = min(3, len(remaining))
+            tournament = random.sample(remaining, tournament_size)
+            winner = max(tournament, key=lambda item: item[1])
+
+            survivors.append(winner[0])
+            remaining.remove(winner)
+
+        return survivors
+
     def crossover(self, parent1, parent2):
         child_genes = {}
         for gene_name in parent1.genes:
@@ -57,22 +69,34 @@ class GeneticAlgorithm:
         return child
     
     
-def mutate(self, gatherer):
-    for gene_name in gatherer.genes:
-        if random.random() < MUTATION_RATE:
-            min_val, max_val = GENE_RANGES[gene_name]
-            current_value = gatherer.genes[gene_name]
+    def mutate(self, gatherer):
+        """Adaptive Gaussian mutation.
 
-            change = random.gauss(
-                0, (max_val - min_val) * 0.05
-            )
+        Mutation strength starts at 8% of each gene's range and shrinks by 2%
+        per generation (never below 2%): explore early, fine-tune later.
+        Values that go past a limit are reflected back inside the range instead
+        of clamped, so evolution isn't pushed toward the extremes.
+        """
+        mutation_strength = max(0.02, 0.08 * (0.98 ** (self.generation - 1)))
 
-            new_value = current_value + change
+        for gene_name in gatherer.genes:
+            if random.random() < MUTATION_RATE:
+                min_val, max_val = GENE_RANGES[gene_name]
+                gene_range = max_val - min_val
+                current_value = gatherer.genes[gene_name]
 
-            gatherer.genes[gene_name] = max(
-                min_val, min(max_val, new_value)
-            )
-    
+                change = random.gauss(0, gene_range * mutation_strength)
+                new_value = current_value + change
+
+                # Keep mutated genes within their allowed ranges (reflect at the edges).
+                while new_value < min_val or new_value > max_val:
+                    if new_value < min_val:
+                        new_value = min_val + (min_val - new_value)
+                    if new_value > max_val:
+                        new_value = max_val - (new_value - max_val)
+
+                gatherer.genes[gene_name] = new_value
+
     def create_next_generation(self, population):
         # Evaluate fitness
         fitness_scores = self.evaluate_fitness(population)
